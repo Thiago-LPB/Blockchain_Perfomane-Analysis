@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synthetic Blockchain &amp; Web3 Speed Lab</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Synthetic Blockchain &amp; Web3 Speed Lab</h1>
+        <div class="subtitle">
+          Lei de Amdahl • TigerBeetle WAL/Superblock/LSM • EIP-7928 BAL • TLOAD/TSTORE • Sealevel &amp; Monad Async
+        </div>
+      </div>
+      <div class="status-pill" id="nodeStatusPill">
+        <span class="dot"></span>
+        <span id="nodeStatusText">Conectando ao nó...</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <!-- Web3 Wallet Card -->
+      <div class="card">
+        <h2>
+          Carteira Web3 (JS + Keccak-256)
+          <span class="badge">Chain ID 1337</span>
+        </h2>
+
+        <label>Conta Ativa</label>
+        <div class="row">
+          <select id="walletSelect"></select>
+          <button id="newWalletBtn" class="secondary" style="flex:0 0 auto; margin-top:0;">+ Nova</button>
+        </div>
+
+        <div class="kv-grid">
+          <div class="kv">
+            <div class="k">Saldo (SYN)</div>
+            <div class="v" id="walletBalance">0</div>
+          </div>
+          <div class="kv">
+            <div class="k">Nonce</div>
+            <div class="v" id="walletNonce">0</div>
+          </div>
+        </div>
+
+        <label>Endereço</label>
+        <div class="mono" id="walletAddress" style="padding:8px; background:#0d131d; border-radius:8px; border:1px solid var(--panel-border);">-</div>
+
+        <div class="row">
+          <button id="faucetBtn" class="green">Faucet (+1.000.000 SYN)</button>
+          <button id="refreshWalletBtn" class="secondary">Atualizar Estado</button>
+        </div>
+
+        <hr style="border:0; border-top:1px solid var(--panel-border); margin:16px 0;" />
+
+        <label>Enviar Transação Assinada (Teste Unitário)</label>
+        <input id="txTo" placeholder="Endereço destino 0x..." />
+        <div class="row">
+          <div>
+            <label>Valor</label>
+            <input id="txAmount" type="number" value="250" min="1" />
+          </div>
+          <div>
+            <label>Modo de Execução</label>
+            <select id="txMode">
+              <option value="sealevel_parallel">Sealevel + BAL</option>
+              <option value="monad_async">Monad Async</option>
+              <option value="prefetch_pipeline">Prefetch + Pipeline</option>
+              <option value="batch_wal">Batch + WAL + LSM</option>
+              <option value="sequential">Sequential (Baseline)</option>
+            </select>
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Storage Slot (opcional)</label>
+            <input id="txStorageSlot" type="number" placeholder="vazio = sem slot" />
+          </div>
+          <div>
+            <label>TLOAD/TSTORE Transient Slot</label>
+            <input id="txTransientSlot" type="number" placeholder="vazio = sem TSTORE" />
+          </div>
+        </div>
+        <button id="sendTxBtn">Assinar &amp; Enviar Transação</button>
+      </div>
+
+      <!-- Practical Speed Test (Batch from Wallet) -->
+      <div class="card">
+        <h2>
+          Teste Prático de Velocidade (Web3 Batch)
+          <span class="badge">Client → Node RPC</span>
+        </h2>
+
+        <div class="row">
+          <div>
+            <label>Quantidade de Txs</label>
+            <input id="batchCount" type="number" value="500" min="10" max="5000" />
+          </div>
+          <div>
+            <label>Contenção (% hot-account)</label>
+            <input id="batchContention" type="number" value="15" min="0" max="100" />
+          </div>
+        </div>
+        <div class="row">
+          <div>
+            <label>Abordagem</label>
+            <select id="batchMode">
+              <option value="sequential">Sequential (Baseline)</option>
+              <option value="batch_wal">Batch + WAL + LSM Netting</option>
+              <option value="prefetch_pipeline">Prefetch + Pipeline</option>
+              <option value="sealevel_parallel" selected>Sealevel + BAL Parallel</option>
+              <option value="monad_async">Monad Async Execution</option>
+            </select>
+          </div>
+          <div>
+            <label>Threads</label>
+            <input id="batchThreads" type="number" value="4" min="1" max="16" />
+          </div>
+        </div>
+
+        <button id="runBatchBtn" class="purple">Assinar em JS &amp; Enviar Lote</button>
+
+        <div class="kv-grid" style="margin-top:14px;">
+          <div class="kv">
+            <div class="k">Engine TPS</div>
+            <div class="v" id="batchEngineTps">-</div>
+          </div>
+          <div class="kv">
+            <div class="k">Round-Trip TPS (incl. rede/JSON)</div>
+            <div class="v" id="batchRttTps">-</div>
+          </div>
+          <div class="kv">
+            <div class="k">Tempo Engine / RTT</div>
+            <div class="v" id="batchTimes">-</div>
+          </div>
+          <div class="kv">
+            <div class="k">Ondas / Conflitos / Netted</div>
+            <div class="v" id="batchMeta">-</div>
+          </div>
+        </div>
+
+        <label>Log da Carteira &amp; Transações</label>
+        <div class="log-box" id="txLog">Pronto. Conecte-se ao nó Zig e execute transações ou benchmarks.</div>
+      </div>
+    </div>
+
+    <!-- Amdahl's Law & 5-Engine Benchmark Comparison -->
+    <div class="card" style="margin-bottom: 20px;">
+      <h2>
+        Comparativo de Performance: 5 Abordagens &amp; Lei de Amdahl
+        <span class="badge" id="rootsMatchBadge">Aguardando execução</span>
+      </h2>
+
+      <div class="row" style="flex-wrap:wrap;">
+        <div>
+          <label>Transações</label>
+          <input id="benchTxCount" type="number" value="1000" min="50" max="10000" />
+        </div>
+        <div>
+          <label>Contas</label>
+          <input id="benchAccounts" type="number" value="128" min="8" max="2048" />
+        </div>
+        <div>
+          <label>Contenção (%)</label>
+          <input id="benchContention" type="number" value="20" min="0" max="100" />
+        </div>
+        <div>
+          <label>TLOAD/TSTORE (%)</label>
+          <input id="benchTransient" type="number" value="30" min="0" max="100" />
+        </div>
+        <div>
+          <label>Threads</label>
+          <input id="benchThreads" type="number" value="4" min="1" max="16" />
+        </div>
+        <div>
+          <label>EVM Rounds/Tx</label>
+          <input id="benchRounds" type="number" value="32" min="1" max="128" />
+        </div>
+      </div>
+
+      <div class="row">
+        <button id="runBenchBtn">Executar Benchmark Comparativo (5 Abordagens)</button>
+      </div>
+
+      <div class="kv-grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); margin-top:14px;">
+        <div class="kv">
+          <div class="k">Fração Paralela (P)</div>
+          <div class="v" id="amdahlP">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Limite Teórico Amdahl</div>
+          <div class="v" id="amdahlMax">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Melhor Speedup Obtido</div>
+          <div class="v" id="bestSpeedup">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Consistência MPT StateRoot</div>
+          <div class="v" id="rootsMatchVal">-</div>
+        </div>
+      </div>
+
+      <div id="benchBars" style="margin-top:16px;"></div>
+
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Abordagem</th>
+              <th class="num">Tempo (ms)</th>
+              <th class="num">TPS</th>
+              <th class="num">Speedup</th>
+              <th class="num">Waves</th>
+              <th class="num">Conflitos</th>
+              <th class="num">Netted (LSM)</th>
+              <th class="num">BAL Entries</th>
+              <th class="num">TLOAD Ignorados</th>
+            </tr>
+          </thead>
+          <tbody id="benchTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TigerBeetle Storage & WAL Telemetry -->
+    <div class="card">
+      <h2>
+        Telemetria de Persistência (TigerBeetle Superblock A/B, Manifests, GC &amp; Ring-Buffer WAL)
+        <span class="badge" id="sbVerifiedBadge">-</span>
+      </h2>
+      <div class="kv-grid" style="grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));">
+        <div class="kv">
+          <div class="k">Bloco Atual</div>
+          <div class="v" id="telBlock">0</div>
+        </div>
+        <div class="kv">
+          <div class="k">Superblock Ativo / Seq</div>
+          <div class="v" id="telSuperblock">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Manifest ID / Blocos Livres</div>
+          <div class="v" id="telManifest">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Blocos Reclamados (GC)</div>
+          <div class="v" id="telGc">0</div>
+        </div>
+        <div class="kv">
+          <div class="k">WAL Ring Buffer (Uso / Total)</div>
+          <div class="v" id="telWal">-</div>
+        </div>
+        <div class="kv">
+          <div class="k">Contas no Estado</div>
+          <div class="v" id="telAccounts">0</div>
+        </div>
+      </div>
+      <label>MPT StateRoot Atual</label>
+      <div class="mono" id="telStateRoot" style="padding:8px; background:#0d131d; border-radius:8px; border:1px solid var(--panel-border);">-</div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
