@@ -1,0 +1,15 @@
+.zig-cache/
+zig-cache/
+zig-out/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.pdb
+
+node_modules/
+
+*.log
+*.tmp
+.DS_Store
