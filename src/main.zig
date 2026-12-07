@@ -56,10 +56,11 @@ pub fn main(init: std.process.Init) !void {
         transient: u8,
         threads: usize,
         rounds: u32,
+        difficulty_bits: u8,
     }{
-        .{ .title = "Low Contention (0% hot-account, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 0, .transient = 40, .threads = 4, .rounds = 32 },
-        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 35, .transient = 30, .threads = 4, .rounds = 32 },
-        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 128, .contention = 85, .transient = 20, .threads = 4, .rounds = 32 },
+        .{ .title = "Low Contention (0% hot-account, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 0, .transient = 40, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 35, .transient = 30, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 128, .contention = 85, .transient = 20, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
     };
 
     for (scenarios) |sc| {
@@ -72,34 +73,37 @@ pub fn main(init: std.process.Init) !void {
             sc.transient,
             sc.threads,
             sc.rounds,
+            sc.difficulty_bits,
         );
 
         try out.print("\n--- {s} ---\n", .{sc.title});
-        try out.print("Amdahl's Law: P={d:.2}, Threads={d}, Theoretical Max Speedup={d:.2}x | Roots Match={}\n", .{
+        try out.print("Amdahl's Law: P={d:.2}, Threads={d}, Theoretical Max Speedup={d:.2}x | Difficulty={d} bits | Roots & BlockHash Match={}\n", .{
             report.amdahl_parallel_fraction,
             report.threads,
             report.amdahl_theoretical_max_speedup,
+            sc.difficulty_bits,
             report.roots_match,
         });
-        try out.print("{s:<26} | {s:>10} | {s:>10} | {s:>8} | {s:>7} | {s:>9} | {s:>6}\n", .{
-            "Approach", "Time (ms)", "TPS", "Speedup", "Waves", "Conflicts", "Netted",
+        try out.print("{s:<26} | {s:>10} | {s:>9} | {s:>10} | {s:>8} | {s:>6} | {s:>9}\n", .{
+            "Approach", "Total (ms)", "Pub (ms)", "TPS", "Speedup", "Waves", "Conflicts",
         });
-        try out.print("{s:-<26}-+-{s:-<10}-+-{s:-<10}-+-{s:-<8}-+-{s:-<7}-+-{s:-<9}-+-{s:-<6}\n", .{
+        try out.print("{s:-<26}-+-{s:-<10}-+-{s:-<9}-+-{s:-<10}-+-{s:-<8}-+-{s:-<6}-+-{s:-<9}\n", .{
             "", "", "", "", "", "", "",
         });
 
         const base_ns: f64 = @floatFromInt(report.results[0].elapsed_ns);
         for (report.results) |r| {
             const ms = @as(f64, @floatFromInt(r.elapsed_ns)) / 1_000_000.0;
+            const pub_ms = @as(f64, @floatFromInt(r.publish_ns)) / 1_000_000.0;
             const speedup = base_ns / @as(f64, @floatFromInt(r.elapsed_ns));
-            try out.print("{s:<26} | {d:>10.3} | {d:>10.1} | {d:>7.2}x | {d:>7} | {d:>9} | {d:>6}\n", .{
+            try out.print("{s:<26} | {d:>10.3} | {d:>9.3} | {d:>10.1} | {d:>7.2}x | {d:>6} | {d:>9}\n", .{
                 r.mode.label(),
                 ms,
+                pub_ms,
                 r.tps,
                 speedup,
                 r.parallel_waves,
                 r.conflicts_detected,
-                r.netted_ops,
             });
         }
     }

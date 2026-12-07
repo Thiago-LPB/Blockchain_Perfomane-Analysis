@@ -177,7 +177,11 @@
         </div>
         <div>
           <label>EVM Rounds/Tx</label>
-          <input id="benchRounds" type="number" value="32" min="1" max="128" />
+          <input id="benchRounds" type="number" value="256" min="1" max="2048" />
+        </div>
+        <div>
+          <label>Dificuldade Pub (bits)</label>
+          <input id="benchDifficulty" type="number" value="12" min="0" max="20" />
         </div>
       </div>
 
@@ -260,6 +264,8 @@
       </div>
       <label>MPT StateRoot Atual</label>
       <div class="mono" id="telStateRoot" style="padding:8px; background:#0d131d; border-radius:8px; border:1px solid var(--panel-border);">-</div>
+      <label>Cadeia de Blocos (Tip Hash ← Parent Hash)</label>
+      <div class="mono" id="telChainHashes" style="padding:8px; background:#0d131d; border-radius:8px; border:1px solid var(--panel-border);">-</div>
     </div>
   </div>
 

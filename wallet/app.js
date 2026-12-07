@@ -60,6 +60,7 @@ async function refreshWalletState() {
     $('telWal').textContent = `${status.wal.count}/${status.wal.capacity} (${status.wal.totalWritten} total)`;
     $('telAccounts').textContent = status.accountsCount;
     $('telStateRoot').textContent = status.superblock.stateRoot;
+    $('telChainHashes').textContent = `Block #${status.blockNumber} (${status.tipHash}) ← Parent (${status.parentHash}) | Diff ${status.difficultyBits} bits, Nonce ${status.blockNonce}`;
 
     const sbBadge = $('sbVerifiedBadge');
     sbBadge.textContent = status.superblock.verified ? 'Checksum OK' : 'Checksum Inválido';
@@ -207,6 +208,7 @@ $('runBenchBtn').addEventListener('click', async () => {
       transientPct: Number($('benchTransient').value),
       threads: Number($('benchThreads').value),
       workRounds: Number($('benchRounds').value),
+      difficultyBits: Number($('benchDifficulty').value),
     };
 
     const report = await provider.call('synth_benchmark', [params]);

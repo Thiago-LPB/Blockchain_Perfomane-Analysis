@@ -133,15 +133,66 @@ pub const AccessEntry = struct {
     was_written: bool,
 };
 
+pub const BlockHeader = struct {
+    number: u64,
+    parent_hash: Hash,
+    state_root: Hash,
+    tx_root: Hash,
+    difficulty_bits: u8,
+    nonce: u64 = 0,
+    block_hash: Hash = zero_hash,
+
+    pub fn computeHash(self: *const BlockHeader) Hash {
+        var buf: [8 + 32 + 32 + 32 + 1 + 8]u8 = undefined;
+        std.mem.writeInt(u64, buf[0..8], self.number, .big);
+        @memcpy(buf[8..40], &self.parent_hash);
+        @memcpy(buf[40..72], &self.state_root);
+        @memcpy(buf[72..104], &self.tx_root);
+        buf[104] = self.difficulty_bits;
+        std.mem.writeInt(u64, buf[105..113], self.nonce, .big);
+        return keccak256(&buf);
+    }
+
+    pub fn meetsDifficulty(hash: Hash, difficulty_bits: u8) bool {
+        if (difficulty_bits == 0) return true;
+        const full_bytes = difficulty_bits / 8;
+        const rem_bits: u3 = @intCast(difficulty_bits % 8);
+        for (0..full_bytes) |i| {
+            if (hash[i] != 0) return false;
+        }
+        if (rem_bits > 0) {
+            const mask: u8 = @as(u8, 0xff) << @intCast(8 - @as(u4, rem_bits));
+            if ((hash[full_bytes] & mask) != 0) return false;
+        }
+        return true;
+    }
+
+    /// Seals the block by finding a nonce whose Keccak-256 header hash satisfies difficulty_bits.
+    pub fn seal(self: *BlockHeader) void {
+        self.nonce = 0;
+        while (true) : (self.nonce += 1) {
+            const h = self.computeHash();
+            if (meetsDifficulty(h, self.difficulty_bits)) {
+                self.block_hash = h;
+                return;
+            }
+        }
+    }
+};
+
 pub const ExecutionStats = struct {
     mode: ExecutionMode,
     tx_count: usize,
     succeeded: usize,
     failed: usize,
     elapsed_ns: u64,
+    publish_ns: u64,
     tps: f64,
     state_root: Hash,
     tx_root: Hash,
+    parent_hash: Hash,
+    block_hash: Hash,
+    block_nonce: u64,
     conflicts_detected: usize,
     parallel_waves: usize,
     netted_ops: usize,

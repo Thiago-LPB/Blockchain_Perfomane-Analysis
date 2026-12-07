@@ -159,7 +159,10 @@ pub fn generateWorkload(
 pub const ExecuteOptions = struct {
     mode: ExecutionMode,
     threads: usize = 4,
-    work_rounds: u32 = 16,
+    work_rounds: u32 = 256,
+    difficulty_bits: u8 = 12,
+    block_number: u64 = 1,
+    parent_hash: Hash = types.zero_hash,
 };
 
 pub fn executeBatch(
@@ -371,70 +374,144 @@ pub fn executeBatch(
 
             const num_workers = @max(opts.threads, 1);
 
-            for (sched.waves) |wave| {
-                const wave_ok = try allocator.alloc(bool, wave.len);
-                defer allocator.free(wave_ok);
-                @memset(wave_ok, false);
+            const executeWaveSlice = struct {
+                fn run(
+                    wave_indices: []const usize,
+                    all_txs: []const Transaction,
+                    accounts: *std.AutoHashMap(Address, Account),
+                    results: []bool,
+                    rounds: u32,
+                ) void {
+                    for (wave_indices, 0..) |tx_idx, local_i| {
+                        const tx = &all_txs[tx_idx];
+                        _ = executeTxCompute(tx, rounds);
+                        const from_ptr = accounts.getPtr(tx.from).?;
+                        const to_ptr = accounts.getPtr(tx.to).?;
+                        if (from_ptr.nonce != tx.nonce or from_ptr.balance < tx.amount) {
+                            results[local_i] = false;
+                            continue;
+                        }
+                        from_ptr.balance -= tx.amount;
+                        from_ptr.nonce += 1;
+                        if (from_ptr == to_ptr) {
+                            from_ptr.balance += tx.amount;
+                        } else {
+                            to_ptr.balance += tx.amount;
+                        }
+                        if (tx.storage_slot) |slot| {
+                            to_ptr.storage_val = slot +% tx.amount;
+                        }
+                        results[local_i] = true;
+                    }
+                }
+            }.run;
 
-                if (num_workers > 1 and wave.len >= 4) {
-                    const actual_workers = @min(num_workers, wave.len);
-                    const WaveCtx = struct {
-                        wave_indices: []const usize,
-                        all_txs: []const Transaction,
-                        accounts: *std.AutoHashMap(Address, Account),
-                        results: []bool,
-                        rounds: u32,
+            // Persistent worker pool across all waves (eliminates per-wave thread spawn/join overhead)
+            const PoolState = struct {
+                wave_gen: std.atomic.Value(usize) = .init(0),
+                done_count: std.atomic.Value(usize) = .init(0),
+                stop: std.atomic.Value(bool) = .init(false),
+                current_wave: []const usize = &.{},
+                current_results: []bool = &.{},
+                active_workers: usize = 0,
+                all_txs: []const Transaction,
+                accounts: *std.AutoHashMap(Address, Account),
+                rounds: u32,
 
-                        fn run(ctx: @This()) void {
-                            for (ctx.wave_indices, 0..) |tx_idx, local_i| {
-                                const tx = &ctx.all_txs[tx_idx];
-                                _ = executeTxCompute(tx, ctx.rounds);
-                                const from_ptr = ctx.accounts.getPtr(tx.from).?;
-                                const to_ptr = ctx.accounts.getPtr(tx.to).?;
-                                if (from_ptr.nonce != tx.nonce or from_ptr.balance < tx.amount) {
-                                    ctx.results[local_i] = false;
-                                    continue;
-                                }
-                                from_ptr.balance -= tx.amount;
-                                from_ptr.nonce += 1;
-                                // Note: if from == to in same tx, pointers alias; handle safely
-                                if (from_ptr == to_ptr) {
-                                    from_ptr.balance += tx.amount;
-                                } else {
-                                    to_ptr.balance += tx.amount;
-                                }
-                                if (tx.storage_slot) |slot| {
-                                    to_ptr.storage_val = slot +% tx.amount;
-                                }
-                                ctx.results[local_i] = true;
+                fn workerLoop(pool: *@This(), worker_id: usize) void {
+                    var seen_gen: usize = 0;
+                    while (true) {
+                        var gen = pool.wave_gen.load(.acquire);
+                        while (gen == seen_gen) {
+                            if (pool.stop.load(.acquire)) return;
+                            std.atomic.spinLoopHint();
+                            gen = pool.wave_gen.load(.acquire);
+                        }
+                        seen_gen = gen;
+                        if (pool.stop.load(.acquire)) return;
+
+                        const n_workers = pool.active_workers;
+                        if (worker_id < n_workers) {
+                            const w_len = pool.current_wave.len;
+                            const chunk = w_len / n_workers;
+                            const s = worker_id * chunk;
+                            const e = if (worker_id == n_workers - 1) w_len else s + chunk;
+                            if (s < e) {
+                                executeWaveSlice(
+                                    pool.current_wave[s..e],
+                                    pool.all_txs,
+                                    pool.accounts,
+                                    pool.current_results[s..e],
+                                    pool.rounds,
+                                );
                             }
                         }
-                    };
-
-                    const threads = try allocator.alloc(std.Thread, actual_workers);
-                    defer allocator.free(threads);
-                    const chunk = wave.len / actual_workers;
-                    for (0..actual_workers) |w| {
-                        const s = w * chunk;
-                        const e = if (w == actual_workers - 1) wave.len else s + chunk;
-                        threads[w] = try std.Thread.spawn(.{}, WaveCtx.run, .{WaveCtx{
-                            .wave_indices = wave[s..e],
-                            .all_txs = txs,
-                            .accounts = &state.accounts,
-                            .results = wave_ok[s..e],
-                            .rounds = opts.work_rounds,
-                        }});
-                    }
-                    for (threads) |t| t.join();
-                } else {
-                    for (wave, 0..) |tx_idx, local_i| {
-                        wave_ok[local_i] = try applyTxToAccounts(&state.accounts, &txs[tx_idx], opts.work_rounds);
+                        _ = pool.done_count.fetchAdd(1, .release);
                     }
                 }
+            };
 
-                for (wave_ok) |ok| {
+            var pool = PoolState{
+                .all_txs = txs,
+                .accounts = &state.accounts,
+                .rounds = opts.work_rounds,
+            };
+
+            const helper_count = if (num_workers > 1) num_workers - 1 else 0;
+            const helpers = try allocator.alloc(std.Thread, helper_count);
+            defer allocator.free(helpers);
+            var spawned_helpers: usize = 0;
+            errdefer {
+                pool.stop.store(true, .release);
+                _ = pool.wave_gen.fetchAdd(1, .release);
+                for (helpers[0..spawned_helpers]) |t| t.join();
+            }
+
+            if (helper_count > 0) {
+                for (0..helper_count) |w| {
+                    helpers[w] = try std.Thread.spawn(.{}, PoolState.workerLoop, .{ &pool, w + 1 });
+                    spawned_helpers += 1;
+                }
+            }
+
+            const wave_ok = try allocator.alloc(bool, txs.len);
+            defer allocator.free(wave_ok);
+
+            for (sched.waves) |wave| {
+                const results = wave_ok[0..wave.len];
+                @memset(results, false);
+
+                if (num_workers > 1 and wave.len >= 8) {
+                    const actual_workers = @min(num_workers, wave.len);
+                    pool.current_wave = wave;
+                    pool.current_results = results;
+                    pool.active_workers = actual_workers;
+                    pool.done_count.store(0, .release);
+                    _ = pool.wave_gen.fetchAdd(1, .release);
+
+                    // Worker 0 runs on coordinator thread
+                    const chunk = wave.len / actual_workers;
+                    const e0 = if (actual_workers == 1) wave.len else chunk;
+                    executeWaveSlice(wave[0..e0], txs, &state.accounts, results[0..e0], opts.work_rounds);
+
+                    // Wait for helper threads
+                    while (pool.done_count.load(.acquire) < helper_count) {
+                        std.atomic.spinLoopHint();
+                    }
+                } else {
+                    executeWaveSlice(wave, txs, &state.accounts, results, opts.work_rounds);
+                }
+
+                for (results) |ok| {
                     if (ok) succeeded += 1 else failed += 1;
                 }
+            }
+
+            if (spawned_helpers > 0) {
+                pool.stop.store(true, .release);
+                _ = pool.wave_gen.fetchAdd(1, .release);
+                for (helpers[0..spawned_helpers]) |t| t.join();
+                spawned_helpers = 0;
             }
 
             // Record EIP-7928 BAL post-execution values
@@ -560,7 +637,22 @@ pub fn executeBatch(
     }
 
     const tx_root = try mpt.computeTxRoot(allocator, txs);
+    const state_root = data_file.currentSuperblock().state_root;
+
+    // Block publication difficulty: seal BlockHeader chained to opts.parent_hash
+    const t_pub_start = std.Io.Timestamp.now(io, .awake);
+    var header = types.BlockHeader{
+        .number = opts.block_number,
+        .parent_hash = opts.parent_hash,
+        .state_root = state_root,
+        .tx_root = tx_root,
+        .difficulty_bits = opts.difficulty_bits,
+    };
+    header.seal();
     const t_end = std.Io.Timestamp.now(io, .awake);
+
+    const publish_ns_i96 = t_pub_start.durationTo(t_end).nanoseconds;
+    const publish_ns: u64 = if (publish_ns_i96 > 1) @intCast(publish_ns_i96) else 1;
     const elapsed_ns_i96 = t_start.durationTo(t_end).nanoseconds;
     const elapsed_ns: u64 = if (elapsed_ns_i96 > 1) @intCast(elapsed_ns_i96) else 1;
     const tps = (@as(f64, @floatFromInt(txs.len)) * 1_000_000_000.0) / @as(f64, @floatFromInt(elapsed_ns));
@@ -571,9 +663,13 @@ pub fn executeBatch(
         .succeeded = succeeded,
         .failed = failed,
         .elapsed_ns = elapsed_ns,
+        .publish_ns = publish_ns,
         .tps = tps,
-        .state_root = data_file.currentSuperblock().state_root,
+        .state_root = state_root,
         .tx_root = tx_root,
+        .parent_hash = header.parent_hash,
+        .block_hash = header.block_hash,
+        .block_nonce = header.nonce,
         .conflicts_detected = conflicts_detected,
         .parallel_waves = parallel_waves,
         .netted_ops = netted_ops,
@@ -605,11 +701,13 @@ pub fn runComparisonBenchmark(
     transient_pct: u8,
     threads: usize,
     work_rounds: u32,
+    difficulty_bits: u8,
 ) !BenchmarkReport {
     var workload = try generateWorkload(allocator, account_count, tx_count, contention_pct, transient_pct, 0xCAFEBABE);
     defer workload.state.deinit();
     defer allocator.free(workload.txs);
 
+    const genesis_parent = types.keccak256("synthetic-genesis-block-0");
     const modes = [_]ExecutionMode{
         .sequential,
         .batch_wal,
@@ -633,9 +731,14 @@ pub fn runComparisonBenchmark(
             .mode = mode,
             .threads = threads,
             .work_rounds = work_rounds,
+            .difficulty_bits = difficulty_bits,
+            .block_number = 1,
+            .parent_hash = genesis_parent,
         });
 
-        if (i > 0 and !std.mem.eql(u8, &results[i].state_root, &results[0].state_root)) {
+        if (i > 0 and (!std.mem.eql(u8, &results[i].state_root, &results[0].state_root) or
+            !std.mem.eql(u8, &results[i].block_hash, &results[0].block_hash)))
+        {
             roots_match = false;
         }
     }
@@ -662,7 +765,7 @@ pub fn runComparisonBenchmark(
 test "all 5 execution modes produce identical deterministic stateRoot" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const report = try runComparisonBenchmark(gpa, io, 20, 40, 25, 30, 4, 2);
+    const report = try runComparisonBenchmark(gpa, io, 20, 40, 25, 30, 4, 2, 4);
     try std.testing.expect(report.roots_match);
     for (report.results) |r| {
         try std.testing.expectEqual(@as(usize, 40), r.succeeded);

@@ -22,6 +22,8 @@ pub const DependencyTable = struct {
     allocator: std.mem.Allocator,
     entries: []SortedTxAccessEntry,
     descriptors: []TxAccessDescriptor,
+    read_slab: []u32,
+    write_slab: []u32,
     transient_ignored_count: usize,
 
     pub fn build(allocator: std.mem.Allocator, txs: []const Transaction) !DependencyTable {
@@ -31,19 +33,18 @@ pub const DependencyTable = struct {
         const entries = try allocator.alloc(SortedTxAccessEntry, txs.len);
         errdefer allocator.free(entries);
 
+        const read_slab = try allocator.alloc(u32, txs.len * 2);
+        errdefer allocator.free(read_slab);
+
+        const write_slab = try allocator.alloc(u32, txs.len * 3);
+        errdefer allocator.free(write_slab);
+
         var transient_ignored: usize = 0;
-        var built_count: usize = 0;
-        errdefer {
-            for (descriptors[0..built_count]) |d| {
-                allocator.free(d.read_resources);
-                allocator.free(d.write_resources);
-            }
-        }
 
         for (txs, 0..) |tx, i| {
             // Read set: sender account (+ storage slot if persistent)
             const read_count: usize = if (tx.storage_slot != null) 2 else 1;
-            const reads = try allocator.alloc(u32, read_count);
+            const reads = read_slab[i * 2 .. i * 2 + read_count];
             reads[0] = types.resourceId(tx.from, null);
             if (tx.storage_slot) |slot| {
                 reads[1] = types.resourceId(tx.to, slot);
@@ -55,7 +56,7 @@ pub const DependencyTable = struct {
                 transient_ignored += 1;
             }
             const write_count: usize = if (tx.storage_slot != null) 3 else 2;
-            const writes = try allocator.alloc(u32, write_count);
+            const writes = write_slab[i * 3 .. i * 3 + write_count];
             writes[0] = types.resourceId(tx.from, null);
             writes[1] = types.resourceId(tx.to, null);
             if (tx.storage_slot) |slot| {
@@ -71,7 +72,6 @@ pub const DependencyTable = struct {
                 .tx_hash = tx.tx_hash,
                 .desc = &descriptors[i],
             };
-            built_count += 1;
         }
 
         // Sort entries by tx_hash for binary search
@@ -85,15 +85,15 @@ pub const DependencyTable = struct {
             .allocator = allocator,
             .entries = entries,
             .descriptors = descriptors,
+            .read_slab = read_slab,
+            .write_slab = write_slab,
             .transient_ignored_count = transient_ignored,
         };
     }
 
     pub fn deinit(self: *DependencyTable) void {
-        for (self.descriptors) |d| {
-            self.allocator.free(d.read_resources);
-            self.allocator.free(d.write_resources);
-        }
+        self.allocator.free(self.read_slab);
+        self.allocator.free(self.write_slab);
         self.allocator.free(self.descriptors);
         self.allocator.free(self.entries);
     }
