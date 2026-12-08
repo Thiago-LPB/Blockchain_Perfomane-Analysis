@@ -121,6 +121,7 @@ fn handleConnection(node: *NodeState, stream: std.Io.net.Stream) !void {
 
         if (method == .OPTIONS) {
             try req.respond("", .{
+                .keep_alive = false,
                 .status = .no_content,
                 .extra_headers = &.{
                     .{ .name = "access-control-allow-origin", .value = "*" },
@@ -136,6 +137,7 @@ fn handleConnection(node: *NodeState, stream: std.Io.net.Stream) !void {
                 break :blk try std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32603,\"message\":\"{s}\"}}}}", .{@errorName(err)});
             };
             try req.respond(resp_json, .{
+                .keep_alive = false,
                 .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
                     .{ .name = "access-control-allow-origin", .value = "*" },
@@ -154,16 +156,17 @@ fn handleConnection(node: *NodeState, stream: std.Io.net.Stream) !void {
         else if (std.mem.eql(u8, target, "/app.js"))
             .{ "wallet/app.js", "application/javascript; charset=utf-8" }
         else {
-            try req.respond("Not Found", .{ .status = .not_found });
+            try req.respond("Not Found", .{ .keep_alive = false, .status = .not_found });
             continue;
         };
 
         const file_bytes = std.Io.Dir.cwd().readFileAlloc(node.io, file_path, arena, .limited(2 * 1024 * 1024)) catch {
-            try req.respond("File not found", .{ .status = .not_found });
+            try req.respond("File not found", .{ .keep_alive = false, .status = .not_found });
             continue;
         };
 
         try req.respond(file_bytes, .{
+            .keep_alive = false,
             .extra_headers = &.{
                 .{ .name = "content-type", .value = content_type },
                 .{ .name = "cache-control", .value = "no-store" },
