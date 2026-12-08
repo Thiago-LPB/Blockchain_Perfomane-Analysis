@@ -64,6 +64,36 @@ inline fn executeTxCompute(tx: *const Transaction, work_rounds: u32) u64 {
     return transient_acc;
 }
 
+/// Stateless per-tx verification fanned out across threads (caller thread takes the last chunk).
+/// Falls back to inline execution if a thread cannot be spawned.
+fn parallelCompute(allocator: std.mem.Allocator, txs: []const Transaction, threads: usize, rounds: u32) void {
+    const Ctx = struct {
+        slice: []const Transaction,
+        rounds: u32,
+        fn run(c: @This()) void {
+            var acc: u64 = 0;
+            for (c.slice) |*tx| acc +%= executeTxCompute(tx, c.rounds);
+            std.mem.doNotOptimizeAway(acc);
+        }
+    };
+    const n = @min(@max(threads, 1), @max(txs.len, 1));
+    const handles = if (n > 1 and txs.len >= n) allocator.alloc(std.Thread, n - 1) catch null else null;
+    if (handles == null) return Ctx.run(.{ .slice = txs, .rounds = rounds });
+    defer allocator.free(handles.?);
+
+    const chunk = txs.len / n;
+    var spawned: usize = 0;
+    for (0..n - 1) |w| {
+        const c = Ctx{ .slice = txs[w * chunk .. (w + 1) * chunk], .rounds = rounds };
+        if (std.Thread.spawn(.{}, Ctx.run, .{c})) |t| {
+            handles.?[spawned] = t;
+            spawned += 1;
+        } else |_| Ctx.run(c);
+    }
+    Ctx.run(.{ .slice = txs[(n - 1) * chunk ..], .rounds = rounds });
+    for (handles.?[0..spawned]) |t| t.join();
+}
+
 /// Applies a single transaction's state transition deterministically.
 fn applyTxToAccounts(
     accounts: *std.AutoHashMap(Address, Account),
@@ -217,46 +247,99 @@ pub fn executeBatch(
         },
 
         .batch_wal => {
-            // TigerBeetle-inspired: batch into Ring-Buffer WAL + LSM Net-Delta coalescing + 1 Superblock commit
-            var lsm = storage.LsmMemTable.init(allocator);
-            defer lsm.deinit();
+            // TigerBeetle-style batch state machine:
+            //  1. Stateless verification (pure per-tx CPU work) runs up-front, in parallel.
+            //  2. Group-commit: ONE WAL pass + ONE batch checksum for the whole batch.
+            //  3. Prefetch: resolve every Address -> dense u32 slot exactly once (single hash pass);
+            //     account data lives in flat arrays, so execution does zero hashing/allocation.
+            //  4. Execute: pure array arithmetic against base+delta (LSM-style netting).
+            //  5. Flush each touched account once, then ONE superblock commit.
+            parallelCompute(allocator, txs, opts.threads, opts.work_rounds);
 
-            for (txs) |*tx| {
-                _ = wal.append(tx);
-                wal_written += 1;
-                _ = executeTxCompute(tx, opts.work_rounds);
+            _ = wal.appendBatch(txs);
+            wal_written = txs.len;
 
-                const from_acc = state.accounts.getPtr(tx.from);
-                // Validate against current balance + accumulated delta
-                const existing_delta = if (lsm.entries.get(tx.from)) |d| d else storage.LsmMemTable.Delta{};
-                if (from_acc == null or
-                    from_acc.?.nonce + existing_delta.nonce_delta != tx.nonce or
-                    @as(i128, @intCast(from_acc.?.balance)) + existing_delta.balance_delta < @as(i128, tx.amount))
+            const cap = txs.len * 2;
+            const addrs = try allocator.alloc(Address, cap);
+            defer allocator.free(addrs);
+            const base = try allocator.alloc(Account, cap);
+            defer allocator.free(base);
+            const exists = try allocator.alloc(bool, cap);
+            defer allocator.free(exists);
+            const bal_delta = try allocator.alloc(i128, cap);
+            defer allocator.free(bal_delta);
+            const nonce_delta = try allocator.alloc(u64, cap);
+            defer allocator.free(nonce_delta);
+            const ops = try allocator.alloc(u32, cap);
+            defer allocator.free(ops);
+            const last_sv = try allocator.alloc(?u64, cap);
+            defer allocator.free(last_sv);
+            const from_ids = try allocator.alloc(u32, txs.len);
+            defer allocator.free(from_ids);
+            const to_ids = try allocator.alloc(u32, txs.len);
+            defer allocator.free(to_ids);
+            @memset(bal_delta, 0);
+            @memset(nonce_delta, 0);
+            @memset(ops, 0);
+            @memset(last_sv, null);
+
+            var index = std.AutoHashMap(Address, u32).init(allocator);
+            defer index.deinit();
+            try index.ensureTotalCapacity(@intCast(@min(cap, state.accounts.count() + txs.len)));
+
+            var n: u32 = 0;
+            for (txs, 0..) |*tx, i| {
+                const pair = [2]Address{ tx.from, tx.to };
+                inline for (pair, 0..) |addr, k| {
+                    const r = index.getOrPutAssumeCapacity(addr);
+                    if (!r.found_existing) {
+                        r.value_ptr.* = n;
+                        addrs[n] = addr;
+                        if (state.accounts.get(addr)) |a| {
+                            base[n] = a;
+                            exists[n] = true;
+                        } else {
+                            base[n] = .{};
+                            exists[n] = false;
+                        }
+                        n += 1;
+                    }
+                    if (k == 0) from_ids[i] = r.value_ptr.* else to_ids[i] = r.value_ptr.*;
+                }
+            }
+
+            for (txs, from_ids, to_ids) |*tx, f, t| {
+                if (!exists[f] or
+                    base[f].nonce + nonce_delta[f] != tx.nonce or
+                    @as(i128, @intCast(base[f].balance)) + bal_delta[f] < @as(i128, tx.amount))
                 {
                     failed += 1;
                     continue;
                 }
-
-                const s_val: ?u64 = if (tx.storage_slot) |s| s +% tx.amount else null;
-                try lsm.recordTransfer(tx.from, tx.to, tx.amount, s_val);
+                bal_delta[f] -= @as(i128, tx.amount);
+                nonce_delta[f] += 1;
+                ops[f] += 1;
+                bal_delta[t] += @as(i128, tx.amount);
+                ops[t] += 1;
+                if (tx.storage_slot) |s| last_sv[t] = s +% tx.amount;
                 succeeded += 1;
                 if (tx.transient_slot != null) transient_ignored += 1;
             }
 
-            netted_ops = lsm.nettedOpsCount();
-
-            // Flush coalesced net deltas to state in one pass
-            var it = lsm.entries.iterator();
-            while (it.next()) |entry| {
-                const acc = try state.getOrCreate(entry.key_ptr.*);
-                const new_bal: i128 = @as(i128, @intCast(acc.balance)) + entry.value_ptr.balance_delta;
-                acc.balance = @intCast(new_bal);
-                acc.nonce += entry.value_ptr.nonce_delta;
-                if (entry.value_ptr.last_storage_val) |sv| {
-                    acc.storage_val = sv;
+            // Flush: one write per touched account (net delta), BAL entry per write.
+            try state.accounts.ensureUnusedCapacity(n);
+            for (0..n) |id| {
+                if (ops[id] == 0) continue;
+                if (ops[id] > 1) {
+                    netted_ops += ops[id] - 1;
+                    if (bal_delta[id] == 0) netted_ops += 1;
                 }
+                const acc = try state.getOrCreate(addrs[id]);
+                acc.balance = @intCast(@as(i128, @intCast(acc.balance)) + bal_delta[id]);
+                acc.nonce += nonce_delta[id];
+                if (last_sv[id]) |sv| acc.storage_val = sv;
                 try bal.record(.{
-                    .address = entry.key_ptr.*,
+                    .address = addrs[id],
                     .storage_slot = null,
                     .post_balance = acc.balance,
                     .post_nonce = acc.nonce,

@@ -58,9 +58,9 @@ pub fn main(init: std.process.Init) !void {
         rounds: u32,
         difficulty_bits: u8,
     }{
-        .{ .title = "Low Contention (0% hot-account, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 0, .transient = 40, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
-        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 35, .transient = 30, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
-        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 128, .contention = 85, .transient = 20, .threads = 8, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "Low Contention (0% hot-account, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 0, .transient = 40, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 35, .transient = 30, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 128, .contention = 85, .transient = 20, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
     };
 
     for (scenarios) |sc| {

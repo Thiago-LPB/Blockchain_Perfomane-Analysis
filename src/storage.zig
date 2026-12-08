@@ -74,6 +74,46 @@ pub const WalRingBuffer = struct {
         return seq;
     }
 
+    /// TigerBeetle-style group commit: the whole batch is journaled in one pass with a
+    /// single batch-level checksum (CRC32 over all tx hashes) instead of one CRC per entry,
+    /// and without a modulo per element. Returns the first sequence number of the batch.
+    pub fn appendBatch(self: *WalRingBuffer, txs: []const Transaction) u64 {
+        const first_seq = self.next_seq;
+        if (txs.len == 0) return first_seq;
+
+        var crc = std.hash.Crc32.init();
+        for (txs) |*tx| crc.update(&tx.tx_hash);
+        const batch_checksum = crc.final();
+
+        var head = self.head;
+        var seq = first_seq;
+        for (txs) |*tx| {
+            self.buffer[head] = .{
+                .seq = seq,
+                .tx_hash = tx.tx_hash,
+                .from = tx.from,
+                .to = tx.to,
+                .amount = tx.amount,
+                .checksum = batch_checksum,
+            };
+            seq += 1;
+            head += 1;
+            if (head == self.capacity) head = 0;
+        }
+        self.head = head;
+        self.next_seq = seq;
+
+        const total = self.count + txs.len;
+        if (total > self.capacity) {
+            self.tail = (self.tail + (total - self.capacity)) % self.capacity;
+            self.count = self.capacity;
+        } else {
+            self.count = total;
+        }
+        self.total_written += txs.len;
+        return first_seq;
+    }
+
     pub fn recentEntries(self: *const WalRingBuffer, allocator: std.mem.Allocator, max_items: usize) ![]WalEntry {
         const n = @min(max_items, self.count);
         const out = try allocator.alloc(WalEntry, n);
