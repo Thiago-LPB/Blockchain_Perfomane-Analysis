@@ -312,3 +312,49 @@ test "WAL ring buffer and Superblock A/B commit + GC" {
     try std.testing.expectEqual(@as(usize, 3), df.total_commits);
     try std.testing.expect(df.gc_reclaimed_blocks >= 1);
 }
+
+/// Real on-disk journal (pwrite + fsync). Used to expose durability cost:
+/// a naive sequencer fsyncs per tx, a TigerBeetle-style one fsyncs once per batch.
+pub const DurableLog = struct {
+    file: std.Io.File,
+    io: std.Io,
+    path: []const u8,
+    offset: u64 = 0,
+    pub const record_size = 20 + 20 + 8 + 32;
+
+    pub fn open(io: std.Io, path: []const u8) !DurableLog {
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        return .{ .file = f, .io = io, .path = path };
+    }
+
+    pub fn close(self: *DurableLog) void {
+        self.file.close(self.io);
+        std.Io.Dir.cwd().deleteFile(self.io, self.path) catch {};
+    }
+
+    fn encode(rec: *[record_size]u8, tx: *const Transaction) void {
+        @memcpy(rec[0..20], &tx.from);
+        @memcpy(rec[20..40], &tx.to);
+        std.mem.writeInt(u64, rec[40..48], tx.amount, .little);
+        @memcpy(rec[48..80], &tx.tx_hash);
+    }
+
+    /// One record + one fsync (per-tx commit).
+    pub fn commitOne(self: *DurableLog, tx: *const Transaction) !void {
+        var rec: [record_size]u8 = undefined;
+        encode(&rec, tx);
+        try self.file.writePositionalAll(self.io, &rec, self.offset);
+        self.offset += record_size;
+        try self.file.sync(self.io);
+    }
+
+    /// Whole batch in a single write + a single fsync (group commit).
+    pub fn commitBatch(self: *DurableLog, allocator: std.mem.Allocator, txs: []const Transaction) !void {
+        const buf = try allocator.alloc(u8, txs.len * record_size);
+        defer allocator.free(buf);
+        for (txs, 0..) |*tx, i| encode(buf[i * record_size ..][0..record_size], tx);
+        try self.file.writePositionalAll(self.io, buf, self.offset);
+        self.offset += buf.len;
+        try self.file.sync(self.io);
+    }
+};

@@ -57,14 +57,21 @@ pub fn main(init: std.process.Init) !void {
         threads: usize,
         rounds: u32,
         difficulty_bits: u8,
+        real: bool = false,
+        durable: bool = false,
+        per_tx: bool = true,
+        reps: u8 = 1,
     }{
-        .{ .title = "Low Contention (0% hot-account, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 0, .transient = 40, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
-        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 128, .contention = 35, .transient = 30, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
-        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 128, .contention = 85, .transient = 20, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "Low Contention (0% hot-account, all-distinct accounts, 40% TLOAD/TSTORE)", .txs = 1000, .accounts = 2048, .contention = 0, .transient = 40, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "Medium Contention (35% hot-account, 30% TLOAD/TSTORE)", .txs = 1000, .accounts = 2048, .contention = 35, .transient = 30, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "High Contention (85% hot-account, Amdahl bottleneck)", .txs = 1000, .accounts = 2048, .contention = 85, .transient = 20, .threads = 12, .rounds = 256, .difficulty_bits = 12 },
+        .{ .title = "L2 Sequencer (Ed25519 verify, 35% contention, no fsync)", .txs = 2000, .accounts = 4096, .contention = 35, .transient = 0, .threads = 12, .rounds = 0, .difficulty_bits = 12, .real = true, .reps = 5 },
+        .{ .title = "L2 Sequencer DURABLE, NAIVE BASELINE (sequential = fsync per tx; others per batch)", .txs = 2000, .accounts = 4096, .contention = 35, .transient = 0, .threads = 12, .rounds = 0, .difficulty_bits = 12, .real = true, .durable = true, .reps = 3 },
+        .{ .title = "L2 DURABLE, FAIR (all modes: one fsync per batch)", .txs = 2000, .accounts = 4096, .contention = 35, .transient = 0, .threads = 12, .rounds = 0, .difficulty_bits = 12, .real = true, .durable = true, .per_tx = false, .reps = 5 },
     };
 
     for (scenarios) |sc| {
-        const report = try bc.engine.runComparisonBenchmark(
+        const report = try bc.engine.runBenchmarkEx(
             gpa,
             io,
             sc.accounts,
@@ -74,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
             sc.threads,
             sc.rounds,
             sc.difficulty_bits,
+            .{ .real_signatures = sc.real, .durable = sc.durable, .per_tx_sync = sc.per_tx, .reps = sc.reps },
         );
 
         try out.print("\n--- {s} ---\n", .{sc.title});
@@ -85,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
             report.roots_match,
         });
         try out.print("{s:<26} | {s:>10} | {s:>9} | {s:>10} | {s:>8} | {s:>6} | {s:>9}\n", .{
-            "Approach", "Total (ms)", "Pub (ms)", "TPS", "Speedup", "Waves", "Conflicts",
+            "Approach", "Exec (ms)", "Pub (ms)", "TPS", "Speedup", "Waves", "Conflicts",
         });
         try out.print("{s:-<26}-+-{s:-<10}-+-{s:-<9}-+-{s:-<10}-+-{s:-<8}-+-{s:-<6}-+-{s:-<9}\n", .{
             "", "", "", "", "", "", "",

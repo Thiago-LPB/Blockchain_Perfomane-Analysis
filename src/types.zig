@@ -76,6 +76,10 @@ pub const Transaction = struct {
     transient_slot: ?u32 = null,
     /// Deterministic Keccak-256 hash of transaction fields
     tx_hash: Hash = zero_hash,
+    /// Real L2 txs carry a signature; when `signed`, the stateless stage runs Ed25519 verify.
+    signed: bool = false,
+    pubkey: [32]u8 = @splat(0),
+    sig: [64]u8 = @splat(0),
 
     pub fn computeHash(self: *const Transaction) Hash {
         var buf: [20 + 20 + 8 + 8 + 5 + 5]u8 = undefined;

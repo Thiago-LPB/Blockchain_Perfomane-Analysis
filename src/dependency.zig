@@ -159,25 +159,28 @@ pub const ParallelSchedule = struct {
         for (txs, 0..) |_, tx_idx| {
             const desc = &dep_table.descriptors[tx_idx];
             var min_wave: usize = 0;
+            var tx_conflicted = false;
 
             // RAW / WAW: must run after any previous write to our read or write resources
             for (desc.read_resources) |r| {
                 if (last_write_wave.get(r)) |w| {
                     min_wave = @max(min_wave, w + 1);
-                    conflicts += 1;
+                    tx_conflicted = true;
                 }
             }
             for (desc.write_resources) |w_res| {
                 if (last_write_wave.get(w_res)) |w| {
                     min_wave = @max(min_wave, w + 1);
-                    conflicts += 1;
+                    tx_conflicted = true;
                 }
                 // WAR: must run after any previous read of a resource we write
                 if (last_read_wave.get(w_res)) |r_w| {
                     min_wave = @max(min_wave, r_w + 1);
-                    conflicts += 1;
+                    tx_conflicted = true;
                 }
             }
+
+            if (tx_conflicted) conflicts += 1; // count each conflicting tx once
 
             while (wave_lists.items.len <= min_wave) {
                 try wave_lists.append(allocator, .empty);

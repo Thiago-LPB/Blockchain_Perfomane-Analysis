@@ -52,10 +52,19 @@ pub const WorldState = struct {
 
 /// Simulates deterministic EVM instruction & signature verification work per transaction.
 /// Keeps CPU work proportional to real EVM execution without altering state semantics.
-inline fn executeTxCompute(tx: *const Transaction, work_rounds: u32) u64 {
-    var h = tx.tx_hash;
-    // If transient storage (TLOAD/TSTORE) is used, simulate transient scratchpad ops
+/// Passed to applyTxToAccounts: the stateless stage already ran in the shared ingress stage.
+const skip_compute: u32 = std.math.maxInt(u32);
+
+/// Stateless per-tx verification. null = invalid signature (tx must be rejected).
+inline fn executeTxCompute(tx: *const Transaction, work_rounds: u32) ?u64 {
     var transient_acc: u64 = tx.transient_slot orelse 0;
+    if (tx.signed) {
+        const Ed = std.crypto.sign.Ed25519;
+        const pk = Ed.PublicKey.fromBytes(tx.pubkey) catch return null;
+        Ed.Signature.fromBytes(tx.sig).verify(&tx.tx_hash, pk) catch return null;
+        return transient_acc;
+    }
+    var h = tx.tx_hash;
     for (0..work_rounds) |r| {
         h[0] ^= @truncate(r);
         h = types.keccak256(&h);
@@ -64,33 +73,39 @@ inline fn executeTxCompute(tx: *const Transaction, work_rounds: u32) u64 {
     return transient_acc;
 }
 
-/// Stateless per-tx verification fanned out across threads (caller thread takes the last chunk).
-/// Falls back to inline execution if a thread cannot be spawned.
-fn parallelCompute(allocator: std.mem.Allocator, txs: []const Transaction, threads: usize, rounds: u32) void {
+/// Shared ingress stage: verifies every tx (threads=1 => serial) and fills `valid`.
+/// The caller thread takes the last chunk; falls back to inline if a spawn fails.
+fn parallelVerify(allocator: std.mem.Allocator, txs: []const Transaction, valid: []bool, threads: usize, rounds: u32) void {
     const Ctx = struct {
         slice: []const Transaction,
+        valid: []bool,
         rounds: u32,
         fn run(c: @This()) void {
             var acc: u64 = 0;
-            for (c.slice) |*tx| acc +%= executeTxCompute(tx, c.rounds);
+            for (c.slice, c.valid) |*tx, *v| {
+                if (executeTxCompute(tx, c.rounds)) |r| {
+                    acc +%= r;
+                    v.* = true;
+                } else v.* = false;
+            }
             std.mem.doNotOptimizeAway(acc);
         }
     };
     const n = @min(@max(threads, 1), @max(txs.len, 1));
     const handles = if (n > 1 and txs.len >= n) allocator.alloc(std.Thread, n - 1) catch null else null;
-    if (handles == null) return Ctx.run(.{ .slice = txs, .rounds = rounds });
+    if (handles == null) return Ctx.run(.{ .slice = txs, .valid = valid, .rounds = rounds });
     defer allocator.free(handles.?);
 
     const chunk = txs.len / n;
     var spawned: usize = 0;
     for (0..n - 1) |w| {
-        const c = Ctx{ .slice = txs[w * chunk .. (w + 1) * chunk], .rounds = rounds };
+        const c = Ctx{ .slice = txs[w * chunk .. (w + 1) * chunk], .valid = valid[w * chunk .. (w + 1) * chunk], .rounds = rounds };
         if (std.Thread.spawn(.{}, Ctx.run, .{c})) |t| {
             handles.?[spawned] = t;
             spawned += 1;
         } else |_| Ctx.run(c);
     }
-    Ctx.run(.{ .slice = txs[(n - 1) * chunk ..], .rounds = rounds });
+    Ctx.run(.{ .slice = txs[(n - 1) * chunk ..], .valid = valid[(n - 1) * chunk ..], .rounds = rounds });
     for (handles.?[0..spawned]) |t| t.join();
 }
 
@@ -100,7 +115,9 @@ fn applyTxToAccounts(
     tx: *const Transaction,
     work_rounds: u32,
 ) !bool {
-    _ = executeTxCompute(tx, work_rounds);
+    if (work_rounds != skip_compute) {
+        if (executeTxCompute(tx, work_rounds) == null) return false;
+    }
 
     const from_ptr = accounts.getPtr(tx.from) orelse return false;
     if (from_ptr.nonce != tx.nonce) return false;
@@ -193,6 +210,10 @@ pub const ExecuteOptions = struct {
     difficulty_bits: u8 = 12,
     block_number: u64 = 1,
     parent_hash: Hash = types.zero_hash,
+    /// Optional durable journal: sequential fsyncs per tx, every other mode once per batch.
+    journal: ?*storage.DurableLog = null,
+    /// true: sequential fsyncs every tx (naive sequencer). false: ALL modes group-commit once per batch.
+    per_tx_sync: bool = true,
 };
 
 pub fn executeBatch(
@@ -201,7 +222,7 @@ pub fn executeBatch(
     state: *WorldState,
     wal: *storage.WalRingBuffer,
     data_file: *storage.DataFile,
-    txs: []const Transaction,
+    all_txs: []const Transaction,
     opts: ExecuteOptions,
 ) !ExecutionStats {
     const t_start = std.Io.Timestamp.now(io, .awake);
@@ -215,8 +236,42 @@ pub fn executeBatch(
     var sb_commits: usize = 0;
     var transient_ignored: usize = 0;
 
+    // Shared ingress stage (same for every mode): verify signatures, drop invalid txs BEFORE they are
+    // journaled or executed. `sequential` verifies serially; every other mode uses opts.threads.
+    var filtered: ?[]Transaction = null;
+    defer if (filtered) |f| allocator.free(f);
+    var txs: []const Transaction = all_txs;
+    {
+        const valid = try allocator.alloc(bool, all_txs.len);
+        defer allocator.free(valid);
+        const vthreads: usize = if (opts.mode == .sequential) 1 else opts.threads;
+        parallelVerify(allocator, all_txs, valid, vthreads, opts.work_rounds);
+        var bad: usize = 0;
+        for (valid) |v| {
+            if (!v) bad += 1;
+        }
+        if (bad > 0) {
+            const f = try allocator.alloc(Transaction, all_txs.len - bad);
+            var k: usize = 0;
+            for (all_txs, valid) |tx, v| {
+                if (v) {
+                    f[k] = tx;
+                    k += 1;
+                }
+            }
+            filtered = f;
+            txs = f;
+            failed += bad;
+        }
+    }
+
     var bal = dependency.BlockAccessList.init(allocator);
     defer bal.deinit();
+
+    // Write-ahead: the ordered batch is made durable BEFORE it is executed/acked.
+    if (opts.journal) |j| {
+        if (opts.mode != .sequential or !opts.per_tx_sync) try j.commitBatch(allocator, txs);
+    }
 
     switch (opts.mode) {
         .sequential => {
@@ -224,7 +279,8 @@ pub fn executeBatch(
             for (txs) |*tx| {
                 _ = wal.append(tx);
                 wal_written += 1;
-                if (try applyTxToAccounts(&state.accounts, tx, opts.work_rounds)) {
+                if (opts.journal) |j| if (opts.per_tx_sync) try j.commitOne(tx);
+                if (try applyTxToAccounts(&state.accounts, tx, skip_compute)) {
                     succeeded += 1;
                     const from_acc = state.accounts.get(tx.from).?;
                     try bal.record(.{
@@ -248,13 +304,12 @@ pub fn executeBatch(
 
         .batch_wal => {
             // TigerBeetle-style batch state machine:
-            //  1. Stateless verification (pure per-tx CPU work) runs up-front, in parallel.
+            //  1. (Shared ingress stage already verified signatures and dropped invalid txs.)
             //  2. Group-commit: ONE WAL pass + ONE batch checksum for the whole batch.
             //  3. Prefetch: resolve every Address -> dense u32 slot exactly once (single hash pass);
             //     account data lives in flat arrays, so execution does zero hashing/allocation.
             //  4. Execute: pure array arithmetic against base+delta (LSM-style netting).
             //  5. Flush each touched account once, then ONE superblock commit.
-            parallelCompute(allocator, txs, opts.threads, opts.work_rounds);
 
             _ = wal.appendBatch(txs);
             wal_written = txs.len;
@@ -371,41 +426,13 @@ pub fn executeBatch(
                 if (tx.transient_slot != null) transient_ignored += 1;
             }
 
-            // Stage 2: Parallelize pure cryptographic/compute verification across threads
-            const num_workers = @min(@max(opts.threads, 1), @max(txs.len, 1));
-            if (num_workers > 1 and txs.len >= num_workers) {
-                const WorkerCtx = struct {
-                    slice: []const Transaction,
-                    rounds: u32,
-                    fn run(ctx: @This()) void {
-                        for (ctx.slice) |*tx| {
-                            _ = executeTxCompute(tx, ctx.rounds);
-                        }
-                    }
-                };
-                const threads = try allocator.alloc(std.Thread, num_workers);
-                defer allocator.free(threads);
-                const chunk = txs.len / num_workers;
-                var spawned: usize = 0;
-                for (0..num_workers) |w| {
-                    const s = w * chunk;
-                    const e = if (w == num_workers - 1) txs.len else s + chunk;
-                    threads[w] = try std.Thread.spawn(.{}, WorkerCtx.run, .{WorkerCtx{
-                        .slice = txs[s..e],
-                        .rounds = opts.work_rounds,
-                    }});
-                    spawned += 1;
-                }
-                for (threads[0..spawned]) |t| t.join();
-            } else {
-                for (txs) |*tx| _ = executeTxCompute(tx, opts.work_rounds);
-            }
+            // Stage 2: signatures already verified by the shared ingress stage.
 
             // Apply state transitions on prefetched working set (0 rounds since already computed)
             for (txs) |*tx| {
                 _ = wal.append(tx);
                 wal_written += 1;
-                if (try applyTxToAccounts(&prefetched, tx, 0)) {
+                if (try applyTxToAccounts(&prefetched, tx, skip_compute)) {
                     succeeded += 1;
                 } else {
                     failed += 1;
@@ -460,14 +487,14 @@ pub fn executeBatch(
             const executeWaveSlice = struct {
                 fn run(
                     wave_indices: []const usize,
-                    all_txs: []const Transaction,
+                    wave_txs: []const Transaction,
                     accounts: *std.AutoHashMap(Address, Account),
                     results: []bool,
                     rounds: u32,
                 ) void {
                     for (wave_indices, 0..) |tx_idx, local_i| {
-                        const tx = &all_txs[tx_idx];
-                        _ = executeTxCompute(tx, rounds);
+                        const tx = &wave_txs[tx_idx];
+                        _ = rounds;
                         const from_ptr = accounts.getPtr(tx.from).?;
                         const to_ptr = accounts.getPtr(tx.to).?;
                         if (from_ptr.nonce != tx.nonce or from_ptr.balance < tx.amount) {
@@ -540,7 +567,11 @@ pub fn executeBatch(
                 .rounds = opts.work_rounds,
             };
 
-            const helper_count = if (num_workers > 1) num_workers - 1 else 0;
+            // Barrier + spin cost only pays off for big waves; small waves run inline on the coordinator.
+            const par_wave_min: usize = 512;
+            var max_wave: usize = 0;
+            for (sched.waves) |w| max_wave = @max(max_wave, w.len);
+            const helper_count = if (num_workers > 1 and max_wave >= par_wave_min) num_workers - 1 else 0;
             const helpers = try allocator.alloc(std.Thread, helper_count);
             defer allocator.free(helpers);
             var spawned_helpers: usize = 0;
@@ -564,7 +595,7 @@ pub fn executeBatch(
                 const results = wave_ok[0..wave.len];
                 @memset(results, false);
 
-                if (num_workers > 1 and wave.len >= 8) {
+                if (helper_count > 0 and wave.len >= par_wave_min) {
                     const actual_workers = @min(num_workers, wave.len);
                     pool.current_wave = wave;
                     pool.current_results = results;
@@ -629,76 +660,68 @@ pub fn executeBatch(
                 wal_written += 1;
             }
 
-            // Speculative parallel compute + optimistic read-set capture
-            const SpecResult = struct {
-                computed: bool = false,
-                conflicted: bool = false,
-            };
-            const spec_results = try allocator.alloc(SpecResult, txs.len);
-            defer allocator.free(spec_results);
-            @memset(spec_results, .{});
+            // Stage A: speculative parallel execution against the PRE-batch snapshot (read-only map).
+            const Spec = struct { ok: bool = false };
+            const spec = try allocator.alloc(Spec, txs.len);
+            defer allocator.free(spec);
+            @memset(spec, .{});
 
-            const num_workers = @min(@max(opts.threads, 1), @max(txs.len, 1));
-            if (num_workers > 1 and txs.len >= num_workers) {
-                const SpecCtx = struct {
-                    slice: []const Transaction,
-                    res: []SpecResult,
-                    rounds: u32,
-                    fn run(ctx: @This()) void {
-                        for (ctx.slice, 0..) |*tx, i| {
-                            _ = executeTxCompute(tx, ctx.rounds);
-                            ctx.res[i].computed = true;
-                        }
+            const SpecCtx = struct {
+                slice: []const Transaction,
+                res: []Spec,
+                accounts: *const std.AutoHashMap(Address, Account),
+                fn run(ctx: @This()) void {
+                    for (ctx.slice, ctx.res) |*tx, *r| {
+                        r.ok = if (ctx.accounts.get(tx.from)) |a| (a.nonce == tx.nonce and a.balance >= tx.amount) else false;
                     }
-                };
-                const threads = try allocator.alloc(std.Thread, num_workers);
-                defer allocator.free(threads);
-                const chunk = txs.len / num_workers;
-                for (0..num_workers) |w| {
-                    const s = w * chunk;
-                    const e = if (w == num_workers - 1) txs.len else s + chunk;
-                    threads[w] = try std.Thread.spawn(.{}, SpecCtx.run, .{SpecCtx{
-                        .slice = txs[s..e],
-                        .res = spec_results[s..e],
-                        .rounds = opts.work_rounds,
-                    }});
                 }
-                for (threads) |t| t.join();
-            } else {
-                for (txs) |*tx| _ = executeTxCompute(tx, opts.work_rounds);
+            };
+            {
+                const n = @min(@max(opts.threads, 1), @max(txs.len, 1));
+                const handles = try allocator.alloc(std.Thread, n);
+                defer allocator.free(handles);
+                const chunk = txs.len / n;
+                var spawned: usize = 0;
+                for (0..n) |w| {
+                    const s0 = w * chunk;
+                    const e0 = if (w == n - 1) txs.len else s0 + chunk;
+                    const c = SpecCtx{ .slice = txs[s0..e0], .res = spec[s0..e0], .accounts = &state.accounts };
+                    if (w < n - 1) {
+                        if (std.Thread.spawn(.{}, SpecCtx.run, .{c})) |th| {
+                            handles[spawned] = th;
+                            spawned += 1;
+                        } else |_| SpecCtx.run(c);
+                    } else SpecCtx.run(c);
+                }
+                for (handles[0..spawned]) |th| th.join();
             }
 
-            // Linear deterministic commit + conflict tracking (producing identical state to sequential!)
-            var seen_writes = std.AutoHashMap(u32, void).init(allocator);
-            defer seen_writes.deinit();
+            // Stage B: deterministic commit in block order. A speculation is valid iff the tx's read set
+            // (its `from` account) was not written by an earlier tx of this batch; otherwise re-execute.
+            var dirty = std.AutoHashMap(Address, void).init(allocator);
+            defer dirty.deinit();
+            try dirty.ensureTotalCapacity(@intCast(txs.len * 2));
 
-            for (txs, 0..) |*tx, i| {
-                const desc = &dep_table.descriptors[i];
-                var has_dep = false;
-                for (desc.read_resources) |r| {
-                    if (seen_writes.contains(r)) {
-                        has_dep = true;
-                        break;
-                    }
-                }
-                if (has_dep) {
+            for (txs, spec) |*tx, sp| {
+                var ok = false;
+                if (dirty.contains(tx.from)) {
                     conflicts_detected += 1;
-                    // Re-execute state transition against latest committed state
-                    if (try applyTxToAccounts(&state.accounts, tx, 0)) {
-                        succeeded += 1;
-                    } else {
-                        failed += 1;
-                    }
-                } else {
-                    if (try applyTxToAccounts(&state.accounts, tx, 0)) {
-                        succeeded += 1;
-                    } else {
-                        failed += 1;
-                    }
+                    ok = try applyTxToAccounts(&state.accounts, tx, skip_compute);
+                } else if (sp.ok) {
+                    const fp = state.accounts.getPtr(tx.from).?;
+                    fp.balance -= tx.amount;
+                    fp.nonce += 1;
+                    const tr = try state.accounts.getOrPut(tx.to);
+                    if (!tr.found_existing) tr.value_ptr.* = .{};
+                    tr.value_ptr.balance += tx.amount;
+                    if (tx.storage_slot) |slot| tr.value_ptr.storage_val = slot +% tx.amount;
+                    ok = true;
                 }
-                for (desc.write_resources) |w_res| {
-                    try seen_writes.put(w_res, {});
-                }
+                if (ok) {
+                    succeeded += 1;
+                    dirty.putAssumeCapacity(tx.from, {});
+                    dirty.putAssumeCapacity(tx.to, {});
+                } else failed += 1;
             }
 
             var it = state.accounts.iterator();
@@ -736,13 +759,13 @@ pub fn executeBatch(
 
     const publish_ns_i96 = t_pub_start.durationTo(t_end).nanoseconds;
     const publish_ns: u64 = if (publish_ns_i96 > 1) @intCast(publish_ns_i96) else 1;
-    const elapsed_ns_i96 = t_start.durationTo(t_end).nanoseconds;
+    const elapsed_ns_i96 = t_start.durationTo(t_pub_start).nanoseconds; // excludes PoW lottery (see Pub)
     const elapsed_ns: u64 = if (elapsed_ns_i96 > 1) @intCast(elapsed_ns_i96) else 1;
-    const tps = (@as(f64, @floatFromInt(txs.len)) * 1_000_000_000.0) / @as(f64, @floatFromInt(elapsed_ns));
+    const tps = (@as(f64, @floatFromInt(all_txs.len)) * 1_000_000_000.0) / @as(f64, @floatFromInt(elapsed_ns));
 
     return .{
         .mode = opts.mode,
-        .tx_count = txs.len,
+        .tx_count = all_txs.len,
         .succeeded = succeeded,
         .failed = failed,
         .elapsed_ns = elapsed_ns,
@@ -775,6 +798,17 @@ pub const BenchmarkReport = struct {
     results: [5]ExecutionStats,
 };
 
+pub const Profile = struct {
+    /// Sign the workload with Ed25519 and verify in the stateless stage (instead of Keccak loop).
+    real_signatures: bool = false,
+    /// Real file journal with fsync (sequential: per tx; others: per batch).
+    durable: bool = false,
+    /// false: every mode group-commits once per batch (isolates the execution architecture).
+    per_tx_sync: bool = true,
+    /// Repetitions per mode; the median-elapsed run is reported.
+    reps: u8 = 1,
+};
+
 pub fn runComparisonBenchmark(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -786,9 +820,48 @@ pub fn runComparisonBenchmark(
     work_rounds: u32,
     difficulty_bits: u8,
 ) !BenchmarkReport {
+    return runBenchmarkEx(allocator, io, account_count, tx_count, contention_pct, transient_pct, threads, work_rounds, difficulty_bits, .{});
+}
+
+fn signWorkload(txs: []Transaction) !void {
+    const Ed = std.crypto.sign.Ed25519;
+    const kp = try Ed.KeyPair.generateDeterministic(@as([32]u8, @splat(7)));
+    for (txs) |*tx| {
+        tx.pubkey = kp.public_key.toBytes();
+        tx.sig = (try kp.sign(&tx.tx_hash, null)).toBytes();
+        tx.signed = true;
+    }
+}
+
+pub fn runBenchmarkEx(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    account_count: usize,
+    tx_count: usize,
+    contention_pct: u8,
+    transient_pct: u8,
+    threads: usize,
+    work_rounds: u32,
+    difficulty_bits: u8,
+    profile: Profile,
+) !BenchmarkReport {
     var workload = try generateWorkload(allocator, account_count, tx_count, contention_pct, transient_pct, 0xCAFEBABE);
     defer workload.state.deinit();
     defer allocator.free(workload.txs);
+    if (profile.real_signatures) try signWorkload(workload.txs);
+
+    // Measured serial fraction: time of the stateless stage run serially (2 passes, keep the warm one).
+    var verify_ns: f64 = 1;
+    {
+        const valid = try allocator.alloc(bool, workload.txs.len);
+        defer allocator.free(valid);
+        for (0..2) |_| {
+            const tv0 = std.Io.Timestamp.now(io, .awake);
+            parallelVerify(allocator, workload.txs, valid, 1, work_rounds);
+            const tv1 = std.Io.Timestamp.now(io, .awake);
+            verify_ns = @floatFromInt(@max(tv0.durationTo(tv1).nanoseconds, 1));
+        }
+    }
 
     const genesis_parent = types.keccak256("synthetic-genesis-block-0");
     const modes = [_]ExecutionMode{
@@ -803,21 +876,38 @@ pub fn runComparisonBenchmark(
     var roots_match = true;
 
     for (modes, 0..) |mode, i| {
-        var state_copy = try workload.state.clone();
-        defer state_copy.deinit();
+        var runs: [9]ExecutionStats = undefined;
+        const reps: usize = @min(@max(profile.reps, 1), 9);
+        const warm: usize = if (reps > 1) 1 else 0; // discard first run (cold caches/threads/file)
+        for (0..reps + warm) |rep| {
+            var state_copy = try workload.state.clone();
+            defer state_copy.deinit();
 
-        var wal = try storage.WalRingBuffer.init(allocator, @max(tx_count, 64));
-        defer wal.deinit();
-        var df = storage.DataFile.init();
+            var wal = try storage.WalRingBuffer.init(allocator, @max(tx_count, 64));
+            defer wal.deinit();
+            var df = storage.DataFile.init();
 
-        results[i] = try executeBatch(allocator, io, &state_copy, &wal, &df, workload.txs, .{
-            .mode = mode,
-            .threads = threads,
-            .work_rounds = work_rounds,
-            .difficulty_bits = difficulty_bits,
-            .block_number = 1,
-            .parent_hash = genesis_parent,
-        });
+            var journal: ?storage.DurableLog = if (profile.durable) try storage.DurableLog.open(io, "l2_bench_journal.bin") else null;
+            defer if (journal) |*j| j.close();
+
+            const r = try executeBatch(allocator, io, &state_copy, &wal, &df, workload.txs, .{
+                .journal = if (journal) |*j| j else null,
+                .per_tx_sync = profile.per_tx_sync,
+                .mode = mode,
+                .threads = threads,
+                .work_rounds = work_rounds,
+                .difficulty_bits = difficulty_bits,
+                .block_number = 1,
+                .parent_hash = genesis_parent,
+            });
+            if (rep >= warm) runs[rep - warm] = r;
+        }
+        std.mem.sort(ExecutionStats, runs[0..reps], {}, struct {
+            fn lt(_: void, x: ExecutionStats, y: ExecutionStats) bool {
+                return x.elapsed_ns < y.elapsed_ns;
+            }
+        }.lt);
+        results[i] = runs[reps / 2];
 
         if (i > 0 and (!std.mem.eql(u8, &results[i].state_root, &results[0].state_root) or
             !std.mem.eql(u8, &results[i].block_hash, &results[0].block_hash)))
@@ -826,9 +916,9 @@ pub fn runComparisonBenchmark(
         }
     }
 
-    // Amdahl's Law: S(N) = 1 / ((1 - P) + P / N)
-    // Parallel fraction P decreases as contention increases (plus serial MPT/commit overhead ~0.08)
-    const p_raw = (1.0 - (@as(f64, @floatFromInt(contention_pct)) / 100.0)) * 0.92;
+    // Amdahl's Law: S(N) = 1 / ((1 - P) + P / N), with P MEASURED = share of the sequential run spent in
+    // the stateless (perfectly parallel) verification stage. State-dependent work is treated as serial.
+    const p_raw = @min(1.0, verify_ns / @as(f64, @floatFromInt(@max(results[0].elapsed_ns, 1))));
     const n_f = @as(f64, @floatFromInt(@max(threads, 1)));
     const amdahl_speedup = 1.0 / ((1.0 - p_raw) + (p_raw / n_f));
 
