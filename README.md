@@ -79,3 +79,17 @@ O servidor em `POST /rpc` aceita chamadas JSON-RPC 2.0 padrão e estendidas:
 - `synth_sendBatch` — Executa um lote de transações no modo selecionado e retorna métricas detalhadas.
 - `synth_benchmark` — Executa o comparativo completo entre os 5 modos e retorna o relatório com cálculo da Lei de Amdahl.
 - `synth_status` — Retorna o estado atual do bloco, Superblock ativo e WAL.
+
+---
+
+## Notas de medição (modelo L2)
+
+- **Estágio de ingresso compartilhado:** antes de journal/execução, todo modo verifica as assinaturas (`sequential` em 1 thread, os demais em `threads`) e **descarta txs inválidas**. Assim a verificação não é mais um diferencial entre modos, e nada inválido é persistido.
+- **Assinaturas reais:** com `real_signatures`, a verificação é Ed25519; caso contrário, o custo simulado de `work_rounds` Keccaks.
+- **Journal durável:** `DurableLog` grava em arquivo com `fsync`, **antes** da execução (write-ahead). `per_tx_sync=true`: o sequencial faz fsync por tx (baseline ingênuo); `false`: todos fazem um fsync por lote (cenário justo para comparar arquiteturas).
+- **`batch_wal`:** group commit (um CRC por lote), prefetch com índice denso `u32`, execução em arrays com deltas (netting no estilo LSM) e uma escrita por conta. A `LsmMemTable` em `storage.zig` é a referência conceitual; o modo usa arrays densos equivalentes.
+- **`monad_async`:** execução especulativa paralela sobre o snapshot; o commit linear invalida a especulação se a conta `from` foi escrita antes no lote e **reexecuta** só essas txs. "Conflitos" = reexecuções reais.
+- **`sealevel_parallel`:** a verificação ocorre antes do agendamento; ondas pequenas (< 512 txs) rodam inline, sem barreira.
+- **Lei de Amdahl:** `P` é **medido** (fração do tempo do sequencial gasta na verificação sem estado). Trabalho dependente de estado conta como serial. Batching e group commit não são paralelismo e não entram no modelo.
+- **Tempo reportado:** `Exec (ms)` exclui a busca de nonce do PoW (`Pub`), que é uma loteria por bloco. Cada modo roda com 1 execução de aquecimento descartada e a mediana das demais.
+- **Contenção 0%:** os cenários usam contas todas distintas (2048/4096), então "0%" realmente não tem conflito.
