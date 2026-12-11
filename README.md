@@ -55,7 +55,7 @@ Valida a Merkle Patricia Trie, WAL/Superblock A/B + GC, tabela de dependências 
 ```bash
 zig build -Doptimize=ReleaseFast run -- bench
 ```
-Executa cenários de baixa (`0%`), média (`35%`) e alta (`85%`) contenção, exibindo tempo (ms), TPS, *speedup*, ondas paralelas, conflitos, operações coalescidas (LSM) e o limite teórico pela **Lei de Amdahl**.
+Executa cenários de baixa (`0%`), média (`35%`) e alta (`85%`) contenção, além dos cenários L2 (assinaturas Ed25519 e journal durável com `fsync`), exibindo tempo (ms), TPS, *speedup*, ondas paralelas, conflitos, operações coalescidas (LSM) e o limite teórico pela **Lei de Amdahl**.
 
 ### 3. Iniciar o nó e abrir a Carteira Web3 no navegador
 ```bash
